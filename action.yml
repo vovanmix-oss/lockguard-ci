@@ -37,11 +37,7 @@ runs:
         LG_OUT: ${{ inputs.output }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
-        fi
         ARGS=("$LG_HEAD" "--min-age-hours" "$LG_AGE" "--format" "$LG_FMT")
         [ -n "$LG_BASE" ] && ARGS+=("--base" "$LG_BASE")
         [ -n "$LG_OUT" ] && ARGS+=("-o" "$LG_OUT")
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        node "${{ github.action_path }}/action/cli.mjs" "${ARGS[@]}"
