@@ -111,10 +111,12 @@ export function parseBunLock(raw: string): LockedPackage[] {
     if (!Array.isArray(tuple) || typeof tuple[0] !== 'string') continue;
     // Tuple format: ["pkg@1.2.3", "registry_url", { ...meta }, "sha512-..."]
     const idStr = tuple[0];
-    const atIdx = idStr.lastIndexOf('@');
+    const npmAliasIdx = idStr.indexOf('@npm:');
+    const normalizedId = npmAliasIdx > 0 ? idStr.slice(npmAliasIdx + 5) : idStr;
+    const atIdx = normalizedId.lastIndexOf('@');
     if (atIdx <= 0) continue;
-    const name = idStr.slice(0, atIdx);
-    const version = idStr.slice(atIdx + 1);
+    const name = normalizedId.slice(0, atIdx);
+    const version = normalizedId.slice(atIdx + 1);
     const resolved = typeof tuple[1] === 'string' && tuple[1] ? tuple[1] : undefined;
     const meta = typeof tuple[2] === 'object' && tuple[2] !== null ? (tuple[2] as Record<string, unknown>) : {};
     const integrity = typeof tuple[3] === 'string' && tuple[3] ? tuple[3] : undefined;
@@ -207,7 +209,98 @@ export function parsePnpmLock(raw: string): LockedPackage[] {
   return Array.from(pkgMap.values());
 }
 
+
+/**
+ * Zero-dependency parser for Yarn Classic (v1) and Yarn Berry (v2/v3/v4) `yarn.lock` files.
+ */
+export function parseYarnLock(raw: string): LockedPackage[] {
+  const lines = raw.split(/\r?\n/);
+  const isBerry = lines.some((l) => /^__metadata:/.test(l.trim()));
+  const pkgMap = new Map<string, LockedPackage>();
+
+  let currentHeaders: string[] = [];
+  let headerLine = 1;
+  let version = '';
+  let resolved = '';
+  let integrity = '';
+
+  const extractNameFromDescriptor = (desc: string): string | null => {
+    let s = desc.trim().replace(/^['"]|['"]$/g, '');
+    if (!s || s === '__metadata') return null;
+    if (/@(?:workspace|link|portal):/.test(s)) return null;
+    const atIdx = s.startsWith('@') ? s.indexOf('@', 1) : s.indexOf('@');
+    if (atIdx <= 0) return null;
+    const rangePart = s.slice(atIdx + 1);
+    if (rangePart.startsWith('npm:')) {
+      const sub = rangePart.slice(4);
+      const subAt = sub.startsWith('@') ? sub.indexOf('@', 1) : sub.indexOf('@');
+      if (subAt > 0) return sub.slice(0, subAt);
+    }
+    return s.slice(0, atIdx);
+  };
+
+  const flushBlock = (): void => {
+    if (currentHeaders.length === 0 || !version) return;
+    for (const h of currentHeaders) {
+      const name = extractNameFromDescriptor(h);
+      if (!name) continue;
+      const key = `${name}@${version}`;
+      if (!pkgMap.has(key)) {
+        pkgMap.set(key, {
+          name,
+          version,
+          ...(resolved ? { resolved } : {}),
+          ...(integrity ? { integrity } : {}),
+          hasInstallScript: false,
+          line: headerLine,
+        });
+      }
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (!line.startsWith(' ') && !line.startsWith('\t') && trimmed.endsWith(':')) {
+      flushBlock();
+      const rawHdr = trimmed.slice(0, -1);
+      currentHeaders = rawHdr.split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, ''));
+      headerLine = i + 1;
+      version = '';
+      resolved = '';
+      integrity = '';
+      continue;
+    }
+
+    if (currentHeaders.length === 0) continue;
+
+    if (isBerry) {
+      const vm = /^version:\s*["']?([^"']+)["']?$/.exec(trimmed);
+      if (vm) version = vm[1]!.trim();
+      const rm = /^resolution:\s*["']?([^"']+)["']?$/.exec(trimmed);
+      if (rm) resolved = rm[1]!.trim();
+      const cm = /^checksum:\s*["']?([^"']+)["']?$/.exec(trimmed);
+      if (cm) integrity = cm[1]!.trim();
+    } else {
+      const vm = /^version\s+["']([^"']+)["']$/.exec(trimmed);
+      if (vm) version = vm[1]!.trim();
+      const rm = /^resolved\s+["']([^"']+)["']$/.exec(trimmed);
+      if (rm) resolved = rm[1]!.trim();
+      const im = /^integrity\s+([^\s"']+)$/.exec(trimmed);
+      if (im) integrity = im[1]!.trim();
+    }
+  }
+  flushBlock();
+
+  return Array.from(pkgMap.values());
+}
+
 export function parseLockfile(filePath: string, rawContent: string): LockedPackage[] {
+  if (filePath.endsWith('yarn.lock')) {
+    return parseYarnLock(rawContent);
+  }
   if (filePath.endsWith('pnpm-lock.yaml') || filePath.endsWith('.yaml') || filePath.endsWith('.yml')) {
     return parsePnpmLock(rawContent);
   }
