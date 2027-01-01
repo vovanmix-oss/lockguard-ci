@@ -1,5 +1,5 @@
 name: 'LockGuard Supply-Chain Lockfile CI Gate'
-description: 'Block freshly compromised npm releases (<72h cool-off), newly injected postinstall scripts, and untrusted tarball URLs across npm, pnpm, and bun lockfiles.'
+description: 'Lint npm, pnpm, yarn, and Bun lockfiles for untrusted registries, missing integrity, and lifecycle scripts.'
 author: 'vovanmix-oss'
 branding:
   icon: 'lock'
