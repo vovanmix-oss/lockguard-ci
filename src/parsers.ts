@@ -56,7 +56,40 @@ export function stripJsonc(raw: string): string {
       out += ch;
     }
   }
-  return out.replace(/,\s*([}\]])/g, '$1');
+  // String-aware trailing-comma removal (never mutates commas inside string literals)
+  let cleaned = '';
+  inStr = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!;
+    if (inStr) {
+      cleaned += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      cleaned += ch;
+    } else if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && (out[j] === ' ' || out[j] === '\t' || out[j] === '\r' || out[j] === '\n')) {
+        j++;
+      }
+      if (out[j] === '}' || out[j] === ']') {
+        continue;
+      }
+      cleaned += ch;
+    } else {
+      cleaned += ch;
+    }
+  }
+  return cleaned;
 }
 
 function extractPkgNameFromNodeModulesKey(pathKey: string): string | null {
@@ -191,7 +224,7 @@ export function parsePnpmLock(raw: string): LockedPackage[] {
     if (!currentKey) continue;
     const entry = pkgMap.get(currentKey)!;
 
-    const intMatch = /integrity:\s*([A-Za-z0-9+/=-]+|sha\d+-[A-Za-z0-9+/=]+)/.exec(line);
+    const intMatch = /integrity:\s*['"]?(sha\d+-[A-Za-z0-9+/=]+|[A-Za-z0-9+/=-]+)['"]?/.exec(line);
     if (intMatch) {
       entry.integrity = intMatch[1]!.replace(/^['"]|['"]$/g, '');
     }
@@ -288,7 +321,7 @@ export function parseYarnLock(raw: string): LockedPackage[] {
       if (vm) version = vm[1]!.trim();
       const rm = /^resolved\s+["']([^"']+)["']$/.exec(trimmed);
       if (rm) resolved = rm[1]!.trim();
-      const im = /^integrity\s+([^\s"']+)$/.exec(trimmed);
+      const im = /^integrity\s+["']?([^\s"']+)["']?$/.exec(trimmed);
       if (im) integrity = im[1]!.trim();
     }
   }

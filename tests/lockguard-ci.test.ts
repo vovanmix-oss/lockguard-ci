@@ -99,3 +99,106 @@ packages:
   assert.equal(bunPkgs[0]?.version, '0.34.0');
   assert.equal(bunPkgs[0]?.hasInstallScript, true);
 });
+
+
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { stripJsonc, parseYarnLock } from '../src/index.js';
+import { runCli } from '../src/cli.js';
+
+test('stripJsonc preserves commas inside strings and parsePnpmLock/parseYarnLock handle quoted integrity', () => {
+  const jsonc = `{
+    // comment
+    "note": "keep, ] and , } intact",
+    "arr": [1, 2,],
+  }`;
+  const parsed = JSON.parse(stripJsonc(jsonc)) as { note: string; arr: number[] };
+  assert.equal(parsed.note, 'keep, ] and , } intact');
+  assert.deepEqual(parsed.arr, [1, 2]);
+
+  const pnpmQuoted = `lockfileVersion: '9.0'
+packages:
+  'safe-pkg@1.0.0':
+    resolution: {integrity: 'sha512-quotedHash=='}
+`;
+  const pnpmPkgs = parsePnpmLock(pnpmQuoted);
+  assert.equal(pnpmPkgs[0]?.integrity, 'sha512-quotedHash==');
+
+  const yarnQuoted = `"safe-pkg@^1.0.0":
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/safe-pkg/-/safe-pkg-1.0.0.tgz"
+  integrity "sha512-yarnQuoted=="
+`;
+  const yarnPkgs = parseYarnLock(yarnQuoted);
+  assert.equal(yarnPkgs[0]?.integrity, 'sha512-yarnQuoted==');
+});
+
+test('LG003 blocks domain-prefix spoofing and git+https, and audits duplicate nested packages', async () => {
+  const lock = JSON.stringify({
+    name: 'demo',
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'demo', version: '1.0.0' },
+      'node_modules/safe': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/safe/-/safe-1.0.0.tgz',
+        integrity: 'sha512-ok==',
+      },
+      'node_modules/nested/node_modules/safe': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org.spoofed/safe-1.0.0.tgz',
+        integrity: 'sha512-evil==',
+        hasInstallScript: true,
+      },
+      'node_modules/gitpkg': {
+        version: '2.0.0',
+        resolved: 'git+https://localhost/org/gitpkg.git',
+        integrity: 'sha512-git==',
+      },
+    },
+  });
+
+  const res = await auditLockfile({
+    headPath: 'package-lock.json',
+    headContent: lock,
+    allowlist: { allowedRegistries: ['https://registry.npmjs.org'] },
+  });
+
+  assert.ok(res.findings.some((f) => f.ruleId === 'LG003' && f.packageId === 'safe@1.0.0'));
+  assert.ok(res.findings.some((f) => f.ruleId === 'LG001' && f.packageId === 'safe@1.0.0'));
+  assert.ok(res.findings.some((f) => f.ruleId === 'LG003' && f.packageId === 'gitpkg@2.0.0'));
+});
+
+test('CLI supports --json and exits 2 on unknown flags or invalid arguments', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lg-cli-'));
+  try {
+    const cleanLock = join(dir, 'package-lock.json');
+    const outJson = join(dir, 'out.json');
+    writeFileSync(
+      cleanLock,
+      JSON.stringify({
+        name: 'demo',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'demo', version: '1.0.0' },
+          'node_modules/zod': {
+            version: '3.24.0',
+            resolved: 'https://registry.npmjs.org/zod/-/zod-3.24.0.tgz',
+            integrity: 'sha512-clean==',
+          },
+        },
+      }),
+    );
+
+    assert.equal(await runCli(['--unknown-flag']), 2);
+    assert.equal(await runCli([cleanLock, '--format', 'xml']), 2);
+    assert.equal(await runCli([cleanLock, '--min-age-hours', 'abc']), 2);
+    assert.equal(await runCli([cleanLock, '--json', '-o', outJson]), 0);
+    const parsedOut = JSON.parse(readFileSync(outJson, 'utf8')) as { ok: boolean; checkedPackages: number };
+    assert.equal(parsedOut.ok, true);
+    assert.equal(parsedOut.checkedPackages, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

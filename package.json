@@ -1,7 +1,7 @@
 {
   "name": "lockguard-ci",
-  "version": "0.1.0",
-  "description": "Zero-external-dependency npm/pnpm/bun lockfile supply-chain CI gate enforcing minimum package publish-age cool-offs, newly-added postinstall/lifecycle script diff blocks, SHA-512 integrity & tarball registry origin validation, and SARIF 2.1.0 output.",
+  "version": "0.1.1",
+  "description": "Supply-chain lockfile CI gate for npm, pnpm, Yarn, and Bun enforcing minimum publish-age cool-offs, newly-added lifecycle script diff blocks, SHA-512 integrity & registry origin validation, and SARIF 2.1.0 output.",
   "license": "MIT",
   "author": "vovanmix",
   "type": "module",
@@ -23,7 +23,8 @@
     "action.yml",
     "README.md",
     "LICENSE",
-    "action"
+    "action",
+    "llms.txt"
   ],
   "engines": {
     "node": ">=18.18.0"

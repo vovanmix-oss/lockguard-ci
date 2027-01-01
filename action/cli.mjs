@@ -3,7 +3,7 @@
 // src/cli.ts
 import { readFile, writeFile } from "node:fs/promises";
 
-// ../_tools/node_modules/ci-report-kit/dist/fingerprint.js
+// node_modules/ci-report-kit/dist/fingerprint.js
 var FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_64 = 0x100000001b3n;
 var MASK_64 = 0xffffffffffffffffn;
@@ -71,7 +71,7 @@ function encodeUriSegment(segment) {
   return encodeURIComponent(raw).replace(/%3A/gi, ":").replace(/%40/gi, "@");
 }
 
-// ../_tools/node_modules/ci-report-kit/dist/xml.js
+// node_modules/ci-report-kit/dist/xml.js
 function stripInvalidXml10Chars(input) {
   let out = "";
   for (let i = 0; i < input.length; i++) {
@@ -101,7 +101,7 @@ function escapeXmlAttr(input) {
   return escapeXmlText(input).replace(/"/g, "&quot;").replace(/'/g, "&apos;").replace(/\n/g, "&#10;").replace(/\r/g, "&#13;").replace(/\t/g, "&#9;");
 }
 
-// ../_tools/node_modules/ci-report-kit/dist/sarif.js
+// node_modules/ci-report-kit/dist/sarif.js
 var SARIF_SCHEMA_URL = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 var SarifBuilder = class {
   opts;
@@ -272,7 +272,7 @@ function resolveEffectiveResultLevel(res, run, rulesById) {
   return rule?.defaultConfiguration?.level ?? "warning";
 }
 
-// ../_tools/node_modules/ci-report-kit/dist/junit.js
+// node_modules/ci-report-kit/dist/junit.js
 var JUnitBuilder = class {
   name;
   suites = [];
@@ -440,7 +440,7 @@ function formatSeconds(sec) {
   return Number(sec.toFixed(6)).toString();
 }
 
-// ../_tools/node_modules/ci-report-kit/dist/convert.js
+// node_modules/ci-report-kit/dist/convert.js
 var LEVEL_RANK = {
   error: 3,
   warning: 2,
@@ -577,7 +577,39 @@ function stripJsonc(raw) {
       out += ch;
     }
   }
-  return out.replace(/,\s*([}\]])/g, "$1");
+  let cleaned = "";
+  inStr = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inStr) {
+      cleaned += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      cleaned += ch;
+    } else if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && (out[j] === " " || out[j] === "	" || out[j] === "\r" || out[j] === "\n")) {
+        j++;
+      }
+      if (out[j] === "}" || out[j] === "]") {
+        continue;
+      }
+      cleaned += ch;
+    } else {
+      cleaned += ch;
+    }
+  }
+  return cleaned;
 }
 function extractPkgNameFromNodeModulesKey(pathKey) {
   const idx = pathKey.lastIndexOf("node_modules/");
@@ -677,7 +709,7 @@ function parsePnpmLock(raw) {
     }
     if (!currentKey) continue;
     const entry = pkgMap.get(currentKey);
-    const intMatch = /integrity:\s*([A-Za-z0-9+/=-]+|sha\d+-[A-Za-z0-9+/=]+)/.exec(line);
+    const intMatch = /integrity:\s*['"]?(sha\d+-[A-Za-z0-9+/=]+|[A-Za-z0-9+/=-]+)['"]?/.exec(line);
     if (intMatch) {
       entry.integrity = intMatch[1].replace(/^['"]|['"]$/g, "");
     }
@@ -761,7 +793,7 @@ function parseYarnLock(raw) {
       if (vm) version = vm[1].trim();
       const rm = /^resolved\s+["']([^"']+)["']$/.exec(trimmed);
       if (rm) resolved = rm[1].trim();
-      const im = /^integrity\s+([^\s"']+)$/.exec(trimmed);
+      const im = /^integrity\s+["']?([^\s"']+)["']?$/.exec(trimmed);
       if (im) integrity = im[1].trim();
     }
   }
@@ -832,6 +864,29 @@ function damerauLevenshtein(a, b) {
   }
   return dp[al][bl];
 }
+function isAllowedRegistryUrl(resolvedUrl, allowedPrefixes) {
+  let target;
+  try {
+    target = new URL(resolvedUrl);
+  } catch {
+    return false;
+  }
+  for (const rawPrefix of allowedPrefixes) {
+    try {
+      const allowed = new URL(rawPrefix);
+      if (target.protocol !== allowed.protocol || target.host !== allowed.host) {
+        continue;
+      }
+      const normAllowedPath = allowed.pathname.endsWith("/") ? allowed.pathname : `${allowed.pathname}/`;
+      if (target.pathname === allowed.pathname || target.pathname.startsWith(normAllowedPath)) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
 async function defaultRegistryPublishTime(name, version) {
   const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
     headers: { Accept: "application/json" }
@@ -861,18 +916,26 @@ async function auditLockfile(options) {
     "https://registry.yarnpkg.com/"
   ];
   const findings = [];
+  const findingKeys = /* @__PURE__ */ new Set();
+  const pushFinding = (f) => {
+    const fk = `${f.ruleId}|${f.packageId}|${f.line}`;
+    if (!findingKeys.has(fk)) {
+      findingKeys.add(fk);
+      findings.push(f);
+    }
+  };
   const seenIds = /* @__PURE__ */ new Set();
   const newlyIntroduced = [];
   for (const pkg of headPkgs) {
     const id = `${pkg.name}@${pkg.version}`;
-    if (seenIds.has(id)) continue;
+    const firstSeen = !seenIds.has(id);
     seenIds.add(id);
     const isNewVersion = basePkgs ? !baseIds.has(id) : true;
     const isBrandNewName = basePkgs ? !baseNames.has(pkg.name) : true;
-    if (isNewVersion) newlyIntroduced.push(pkg);
+    if (firstSeen && isNewVersion) newlyIntroduced.push(pkg);
     if (pkg.hasInstallScript && !allowScripts.has(id) && !allowScripts.has(pkg.name)) {
       if (!basePkgs || !baseScriptIds.has(id)) {
-        findings.push({
+        pushFinding({
           ruleId: "LG001",
           level: "error",
           packageId: id,
@@ -882,16 +945,16 @@ async function auditLockfile(options) {
       }
     }
     if (pkg.resolved) {
-      if (/^(http:\/\/|git\+http:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
-        findings.push({
+      if (/^(http:\/\/|git\+http:\/\/|git\+https:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
+        pushFinding({
           ruleId: "LG003",
           level: "error",
           packageId: id,
           line: pkg.line,
           message: `Package '${id}' uses insecure or mutable git/HTTP tarball source '${pkg.resolved}'.`
         });
-      } else if (pkg.resolved.startsWith("https://") && !allowedRegistries.some((prefix) => pkg.resolved.startsWith(prefix))) {
-        findings.push({
+      } else if (pkg.resolved.startsWith("https://") && !isAllowedRegistryUrl(pkg.resolved, allowedRegistries)) {
+        pushFinding({
           ruleId: "LG003",
           level: "error",
           packageId: id,
@@ -901,7 +964,7 @@ async function auditLockfile(options) {
       }
     }
     if (!pkg.integrity) {
-      findings.push({
+      pushFinding({
         ruleId: "LG004",
         level: "warning",
         packageId: id,
@@ -909,7 +972,7 @@ async function auditLockfile(options) {
         message: `Package '${id}' is missing a cryptographic subresource integrity hash.`
       });
     } else if (pkg.integrity.startsWith("sha1-")) {
-      findings.push({
+      pushFinding({
         ruleId: "LG004",
         level: "error",
         packageId: id,
@@ -920,7 +983,7 @@ async function auditLockfile(options) {
     if (isBrandNewName && !pkg.name.startsWith("@") && !HIGH_VALUE_TARGETS.includes(pkg.name)) {
       for (const target of HIGH_VALUE_TARGETS) {
         if (target.length >= 5 && damerauLevenshtein(pkg.name, target) === 1) {
-          findings.push({
+          pushFinding({
             ruleId: "LG005",
             level: "warning",
             packageId: id,
@@ -945,7 +1008,7 @@ async function auditLockfile(options) {
       if (!Number.isFinite(pubMs)) continue;
       const ageHours = (nowMs - pubMs) / 36e5;
       if (ageHours < minAgeHours) {
-        findings.push({
+        pushFinding({
           ruleId: "LG002",
           level: "error",
           packageId: id,
@@ -957,7 +1020,7 @@ async function auditLockfile(options) {
   }
   const builder = new SarifBuilder({
     toolName: "lockguard-ci",
-    toolVersion: "0.1.0",
+    toolVersion: "0.1.1",
     informationUri: "https://github.com/vovanmix-oss/lockguard-ci"
   });
   builder.addRule({
@@ -1004,6 +1067,7 @@ async function auditLockfile(options) {
 }
 
 // src/cli.ts
+var USAGE = "Usage: lockguard-ci <lockfile> [--base <base-lockfile>] [--min-age-hours <N>] [--allowlist <.lockguard-allow.json>] [--format markdown|json|sarif|junit] [--json] [-o <out>]\n";
 async function runCli(argv) {
   let headPath = "";
   let basePath = "";
@@ -1014,32 +1078,74 @@ async function runCli(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") {
-      process.stdout.write(
-        "Usage: lockguard-ci <lockfile> [--base <base-lockfile>] [--min-age-hours <N>] [--allowlist <.lockguard-allow.json>] [--format markdown|json|sarif|junit] [-o <out>]\n"
-      );
+      process.stdout.write(USAGE);
       return 0;
     } else if (a === "--base") {
       basePath = argv[++i] ?? "";
+      if (!basePath) {
+        process.stderr.write("Error: --base requires a file path.\n");
+        return 2;
+      }
     } else if (a === "--allowlist") {
       allowPath = argv[++i] ?? "";
+      if (!allowPath) {
+        process.stderr.write("Error: --allowlist requires a file path.\n");
+        return 2;
+      }
     } else if (a === "--min-age-hours") {
-      minAgeHours = Number(argv[++i] ?? "0");
+      const rawAge = argv[++i];
+      const parsedAge = Number(rawAge);
+      if (rawAge === void 0 || !Number.isFinite(parsedAge) || parsedAge < 0) {
+        process.stderr.write(`Error: --min-age-hours must be a non-negative number, got '${rawAge ?? ""}'.
+`);
+        return 2;
+      }
+      minAgeHours = parsedAge;
+    } else if (a === "--json") {
+      format = "json";
     } else if (a === "--format") {
       const f = argv[++i];
-      if (f === "markdown" || f === "json" || f === "sarif" || f === "junit") format = f;
+      if (f === "markdown" || f === "json" || f === "sarif" || f === "junit") {
+        format = f;
+      } else {
+        process.stderr.write(`Error: unsupported --format '${f ?? ""}'. Expected markdown, json, sarif, or junit.
+`);
+        return 2;
+      }
     } else if (a === "-o" || a === "--output") {
       outputPath = argv[++i] ?? "";
-    } else if (!a.startsWith("-")) {
+      if (!outputPath) {
+        process.stderr.write("Error: --output requires a file path.\n");
+        return 2;
+      }
+    } else if (a.startsWith("-")) {
+      process.stderr.write(`Error: unknown option '${a}'.
+${USAGE}`);
+      return 2;
+    } else if (!headPath) {
       headPath = a;
+    } else {
+      process.stderr.write(`Error: unexpected positional argument '${a}'.
+${USAGE}`);
+      return 2;
     }
   }
   if (!headPath) {
     process.stderr.write("Error: lockfile path required.\n");
     return 2;
   }
-  const headContent = await readFile(headPath, "utf8");
-  const baseContent = basePath ? await readFile(basePath, "utf8") : void 0;
-  const allowlist = allowPath ? JSON.parse(await readFile(allowPath, "utf8")) : void 0;
+  let headContent;
+  let baseContent;
+  let allowlist;
+  try {
+    headContent = await readFile(headPath, "utf8");
+    baseContent = basePath ? await readFile(basePath, "utf8") : void 0;
+    allowlist = allowPath ? JSON.parse(await readFile(allowPath, "utf8")) : void 0;
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}
+`);
+    return 2;
+  }
   const res = await auditLockfile({
     headPath,
     headContent,
@@ -1047,13 +1153,23 @@ async function runCli(argv) {
     minAgeHours,
     ...allowlist ? { allowlist } : {}
   });
+  const hasError = res.findings.some((f) => f.level === "error");
   let rendered = "";
   if (format === "sarif") {
     rendered = JSON.stringify(res.sarif, null, 2) + "\n";
   } else if (format === "junit") {
     rendered = serializeJUnit(sarifToJUnit(res.sarif)) + "\n";
   } else if (format === "json") {
-    rendered = JSON.stringify({ checkedPackages: res.checkedPackages, findings: res.findings }, null, 2) + "\n";
+    rendered = JSON.stringify(
+      {
+        ok: !hasError,
+        checkedPackages: res.checkedPackages,
+        addedOrUpdatedPackages: res.addedOrUpdatedPackages,
+        findings: res.findings
+      },
+      null,
+      2
+    ) + "\n";
   } else {
     const lines = [
       `### LockGuard Supply-Chain Audit (\`${headPath}\`)`,
@@ -1070,7 +1186,7 @@ async function runCli(argv) {
   } else {
     process.stdout.write(rendered);
   }
-  return res.findings.some((f) => f.level === "error") ? 1 : 0;
+  return hasError ? 1 : 0;
 }
 if (import.meta.url === `file://${process.argv[1]}`) {
   runCli(process.argv.slice(2)).then((c) => {

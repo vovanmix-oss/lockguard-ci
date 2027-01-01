@@ -1,6 +1,6 @@
 # lockguard-ci
 
-Zero-external-dependency supply-chain lockfile gate for **`package-lock.json` (v2/v3)**, **`pnpm-lock.yaml` (v6/v9)**, and **`bun.lock` (JSONC)**, built on [`ci-report-kit`](https://github.com/vovanmix-oss/ci-report-kit) and engineered directly around the 2026 npm supply-chain compromise postmortems:
+Supply-chain lockfile gate with zero-dependency parsers for **`package-lock.json` (v2/v3)**, **`pnpm-lock.yaml` (v6/v9)**, **`yarn.lock` (Classic v1 & Berry v2-v4)**, and **`bun.lock` (JSONC)**, built on [`ci-report-kit`](https://github.com/vovanmix-oss/ci-report-kit) and engineered directly around the 2026 npm supply-chain compromise postmortems:
 
 - **`LG001` Newly-Added Lifecycle Script Diff Gate**: Blocks PRs when a newly added or upgraded dependency introduces `hasInstallScript: true` (`preinstall` / `install` / `postinstall`) not present in the base lockfile or explicit `.lockguard-allow.json` allowlist.
 - **`LG002` Minimum Release-Age Cool-Off (`--min-age-hours 72`)**: Verifies package `time[version]` against the npm registry so compromised zero-day releases are quarantined before entering CI builds.
@@ -13,6 +13,12 @@ Zero-external-dependency supply-chain lockfile gate for **`package-lock.json` (v
 ```bash
 npx lockguard-ci package-lock.json --base main-package-lock.json --min-age-hours 72 --format sarif -o lockguard.sarif
 ```
+
+```bash
+npx lockguard-ci pnpm-lock.yaml --json
+```
+
+Exit codes: `0` clean (or warnings only), `1` error-level findings detected, `2` invalid CLI usage or unreadable input.
 
 ## License
 

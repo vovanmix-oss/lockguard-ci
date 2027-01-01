@@ -82,6 +82,30 @@ export function damerauLevenshtein(a: string, b: string): number {
   return dp[al]![bl]!;
 }
 
+function isAllowedRegistryUrl(resolvedUrl: string, allowedPrefixes: readonly string[]): boolean {
+  let target: URL;
+  try {
+    target = new URL(resolvedUrl);
+  } catch {
+    return false;
+  }
+  for (const rawPrefix of allowedPrefixes) {
+    try {
+      const allowed = new URL(rawPrefix);
+      if (target.protocol !== allowed.protocol || target.host !== allowed.host) {
+        continue;
+      }
+      const normAllowedPath = allowed.pathname.endsWith('/') ? allowed.pathname : `${allowed.pathname}/`;
+      if (target.pathname === allowed.pathname || target.pathname.startsWith(normAllowedPath)) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
 export async function defaultRegistryPublishTime(name: string, version: string): Promise<string | null> {
   const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
     headers: { Accept: 'application/json' },
@@ -123,22 +147,30 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
   ];
 
   const findings: LockguardFinding[] = [];
+  const findingKeys = new Set<string>();
+  const pushFinding = (f: LockguardFinding): void => {
+    const fk = `${f.ruleId}|${f.packageId}|${f.line}`;
+    if (!findingKeys.has(fk)) {
+      findingKeys.add(fk);
+      findings.push(f);
+    }
+  };
   const seenIds = new Set<string>();
   const newlyIntroduced: LockedPackage[] = [];
 
   for (const pkg of headPkgs) {
     const id = `${pkg.name}@${pkg.version}`;
-    if (seenIds.has(id)) continue;
+    const firstSeen = !seenIds.has(id);
     seenIds.add(id);
 
     const isNewVersion = basePkgs ? !baseIds.has(id) : true;
     const isBrandNewName = basePkgs ? !baseNames.has(pkg.name) : true;
-    if (isNewVersion) newlyIntroduced.push(pkg);
+    if (firstSeen && isNewVersion) newlyIntroduced.push(pkg);
 
     // LG001: Newly introduced lifecycle install script
     if (pkg.hasInstallScript && !allowScripts.has(id) && !allowScripts.has(pkg.name)) {
       if (!basePkgs || !baseScriptIds.has(id)) {
-        findings.push({
+        pushFinding({
           ruleId: 'LG001',
           level: 'error',
           packageId: id,
@@ -150,8 +182,8 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
 
     // LG003: Tarball origin & unencrypted transport gate
     if (pkg.resolved) {
-      if (/^(http:\/\/|git\+http:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
-        findings.push({
+      if (/^(http:\/\/|git\+http:\/\/|git\+https:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
+        pushFinding({
           ruleId: 'LG003',
           level: 'error',
           packageId: id,
@@ -160,9 +192,9 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
         });
       } else if (
         pkg.resolved.startsWith('https://') &&
-        !allowedRegistries.some((prefix) => pkg.resolved!.startsWith(prefix))
+        !isAllowedRegistryUrl(pkg.resolved, allowedRegistries)
       ) {
-        findings.push({
+        pushFinding({
           ruleId: 'LG003',
           level: 'error',
           packageId: id,
@@ -174,7 +206,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
 
     // LG004: Missing or weak SHA-1 integrity hash
     if (!pkg.integrity) {
-      findings.push({
+      pushFinding({
         ruleId: 'LG004',
         level: 'warning',
         packageId: id,
@@ -182,7 +214,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
         message: `Package '${id}' is missing a cryptographic subresource integrity hash.`,
       });
     } else if (pkg.integrity.startsWith('sha1-')) {
-      findings.push({
+      pushFinding({
         ruleId: 'LG004',
         level: 'error',
         packageId: id,
@@ -195,7 +227,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
     if (isBrandNewName && !pkg.name.startsWith('@') && !HIGH_VALUE_TARGETS.includes(pkg.name)) {
       for (const target of HIGH_VALUE_TARGETS) {
         if (target.length >= 5 && damerauLevenshtein(pkg.name, target) === 1) {
-          findings.push({
+          pushFinding({
             ruleId: 'LG005',
             level: 'warning',
             packageId: id,
@@ -222,7 +254,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
       if (!Number.isFinite(pubMs)) continue;
       const ageHours = (nowMs - pubMs) / 3_600_000;
       if (ageHours < minAgeHours) {
-        findings.push({
+        pushFinding({
           ruleId: 'LG002',
           level: 'error',
           packageId: id,
@@ -235,7 +267,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
 
   const builder = new SarifBuilder({
     toolName: 'lockguard-ci',
-    toolVersion: '0.1.0',
+    toolVersion: '0.1.1',
     informationUri: 'https://github.com/vovanmix-oss/lockguard-ci',
   });
   builder.addRule({
