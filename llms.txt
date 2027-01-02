@@ -1,19 +1,19 @@
 # lockguard-ci
 
-> Supply-chain lockfile CI gate for package-lock.json (v2/v3), pnpm-lock.yaml (v6/v9), yarn.lock (v1/Berry), and bun.lock (JSONC).
+> Supply-chain lockfile CI gate for package-lock.json (v1/v2/v3), pnpm-lock.yaml (v5.4/v6/v9), yarn.lock (Classic v1 & Berry v2-v4), and bun.lock (JSONC).
 
 ## CLI
 - `lockguard-ci <lockfile> [--base <base-lockfile>] [--min-age-hours <N>] [--allowlist <.lockguard-allow.json>] [--format markdown|json|sarif|junit] [--json] [-o <out>]`
-- `--json`: prints `{ ok, checkedPackages, addedOrUpdatedPackages, findings }`.
-- Exit codes: `0` = no error findings, `1` = error finding(s) detected, `2` = invalid arguments or unreadable input.
+- `--json`: prints `{ ok, checkedPackages, addedOrUpdatedPackages, findings }` (or `{ ok: false, error }` on usage/parse errors).
+- Exit codes: `0` = no error findings, `1` = error finding(s) detected, `2` = invalid arguments or unreadable/malformed input.
 
 ## Rules
 - `LG001` (error): newly added/upgraded package with `hasInstallScript` / `requiresBuild` not in base lockfile or allowlist.
 - `LG002` (error): newly added/upgraded package younger than `--min-age-hours`.
-- `LG003` (error): insecure/mutable protocol or untrusted HTTPS registry origin.
-- `LG004` (warning/error): missing integrity hash (warning) or weak `sha1-` integrity digest (error).
+- `LG003` (error): non-HTTPS/mutable protocol, URL userinfo credentials, or untrusted HTTPS registry origin.
+- `LG004` (warning/error): missing integrity hash (warning) or weak (`sha1-`/`md5-`/`sha256-`) / malformed non-`sha512-` integrity digest (error).
 - `LG005` (warning): Damerau-Levenshtein distance-1 typosquat of high-target npm package.
 
 ## Library API (ESM & CJS)
 - `auditLockfile(options)`: returns `{ findings, sarif, checkedPackages, addedOrUpdatedPackages }`.
-- `parseLockfile(filePath, rawContent)`, `parseNpmPackageLock`, `parsePnpmLock`, `parseYarnLock`, `parseBunLock`, `stripJsonc`, `damerauLevenshtein`.
+- `parseLockfile(filePath, rawContent)`, `parseNpmPackageLock`, `parsePnpmLock`, `parseYarnLock`, `parseBunLock`, `stripJsonc`, `damerauLevenshtein`, `isAllowedRegistryUrl`, `validateLockguardAllowlist`.

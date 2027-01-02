@@ -1,6 +1,8 @@
 import { SarifBuilder, type SarifLevel, type SarifLog } from 'ci-report-kit';
 import { parseLockfile, type LockedPackage } from './parsers.js';
 
+export const LOCKGUARD_VERSION = '0.1.1';
+
 export interface LockguardAllowlist {
   allowInstallScripts?: string[]; // e.g. ["esbuild@0.25.0"]
   allowFreshPackages?: string[];  // e.g. ["@myorg/sdk@1.2.0"]
@@ -53,9 +55,23 @@ const HIGH_VALUE_TARGETS = [
   'vite',
   'vitest',
   'webpack',
-  'ws',
   'zod',
 ];
+
+export function validateLockguardAllowlist(raw: unknown): LockguardAllowlist {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid LockGuard allowlist: expected a JSON object');
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const field of ['allowInstallScripts', 'allowFreshPackages', 'allowedRegistries'] as const) {
+    if (rec[field] !== undefined) {
+      if (!Array.isArray(rec[field]) || !rec[field].every((x) => typeof x === 'string')) {
+        throw new Error(`Invalid LockGuard allowlist field "${field}": expected an array of strings`);
+      }
+    }
+  }
+  return rec as LockguardAllowlist;
+}
 
 export function damerauLevenshtein(a: string, b: string): number {
   const al = a.length;
@@ -82,16 +98,23 @@ export function damerauLevenshtein(a: string, b: string): number {
   return dp[al]![bl]!;
 }
 
-function isAllowedRegistryUrl(resolvedUrl: string, allowedPrefixes: readonly string[]): boolean {
+export function isAllowedRegistryUrl(resolvedUrl: string, allowedPrefixes: readonly string[]): boolean {
   let target: URL;
   try {
-    target = new URL(resolvedUrl);
+    target = new URL(resolvedUrl.trim());
   } catch {
+    return false;
+  }
+  if (target.protocol !== 'https:') {
+    return false;
+  }
+  if (target.username !== '' || target.password !== '') {
     return false;
   }
   for (const rawPrefix of allowedPrefixes) {
     try {
-      const allowed = new URL(rawPrefix);
+      const allowed = new URL(rawPrefix.trim());
+      if (allowed.protocol !== 'https:') continue;
       if (target.protocol !== allowed.protocol || target.host !== allowed.host) {
         continue;
       }
@@ -106,13 +129,131 @@ function isAllowedRegistryUrl(resolvedUrl: string, allowedPrefixes: readonly str
   return false;
 }
 
+function classifyResolvedOrigin(
+  pkg: LockedPackage,
+  allowedRegistries: readonly string[],
+): { ok: true } | { ok: false; reason: 'protocol' | 'origin'; display: string } {
+  if (!pkg.resolved) return { ok: true };
+  let candidate = pkg.resolved.trim();
+  if (!candidate) return { ok: true };
+
+  // Unwrap Yarn Berry locators: `<pkgName>@<locator>` (e.g. `foo@npm:1.0.0`, `foo@https://evil.com/foo.tgz`, `foo@patch:foo@npm%3A1.0.0#...`)
+  if (pkg.isYarnBerry) {
+    const unwrapBerry = (spec: string): string => {
+      const atIdx = spec.startsWith('@') ? spec.indexOf('@', 1) : spec.indexOf('@');
+      return atIdx > 0 ? spec.slice(atIdx + 1) : spec;
+    };
+    let locator = unwrapBerry(candidate);
+    if (locator.startsWith('patch:')) {
+      const hashIdx = locator.indexOf('#');
+      const inner = decodeURIComponent(hashIdx > 0 ? locator.slice(6, hashIdx) : locator.slice(6));
+      locator = unwrapBerry(inner);
+    }
+    if (locator.startsWith('workspace:') || locator.startsWith('portal:')) {
+      return { ok: true };
+    }
+    if (locator.startsWith('npm:')) {
+      const allowsPublicNpmOrYarn = allowedRegistries.some((r) => {
+        try {
+          const u = new URL(r.trim());
+          return u.protocol === 'https:' && (u.host === 'registry.npmjs.org' || u.host === 'registry.yarnpkg.com');
+        } catch {
+          return false;
+        }
+      });
+      return allowsPublicNpmOrYarn
+        ? { ok: true }
+        : { ok: false, reason: 'origin', display: candidate };
+    }
+    candidate = locator;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, reason: 'protocol', display: candidate };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'protocol', display: candidate };
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, reason: 'origin', display: candidate };
+  }
+  if (!isAllowedRegistryUrl(candidate, allowedRegistries)) {
+    return { ok: false, reason: 'origin', display: candidate };
+  }
+  return { ok: true };
+}
+
+const VALID_SHA512_SRI_RE = /^sha512-[A-Za-z0-9+/]{2,}={0,2}(?:\?[^\s]+)?$/;
+const WEAK_DIGEST_RE = /^(?:sha1|md5)-/i;
+const SUB_SHA512_SRI_RE = /^sha(?:224|256|384)-/i;
+const VALID_YARN_BERRY_CHECKSUM_RE = /^(?:[0-9a-z]+\/)?[0-9a-f]{8,128}$/i;
+
+function classifyIntegrity(
+  pkg: LockedPackage,
+): { ok: true } | { ok: false; level: SarifLevel; message: string } {
+  const id = `${pkg.name}@${pkg.version}`;
+  const raw = pkg.integrity?.trim() ?? '';
+  if (!raw) {
+    if (pkg.inBundle && !pkg.resolved) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      level: 'warning',
+      message: `Package '${id}' is missing a cryptographic subresource integrity hash.`,
+    };
+  }
+
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (WEAK_DIGEST_RE.test(tok)) {
+      return {
+        ok: false,
+        level: 'error',
+        message: `Package '${id}' uses deprecated weak integrity digest ('${tok.slice(0, 16)}...'). Require sha512-.`,
+      };
+    }
+    if (SUB_SHA512_SRI_RE.test(tok)) {
+      return {
+        ok: false,
+        level: 'error',
+        message: `Package '${id}' uses non-SHA-512 integrity digest ('${tok.slice(0, 16)}...'). Require sha512-.`,
+      };
+    }
+  }
+
+  if (pkg.isYarnBerry && tokens.length === 1 && VALID_YARN_BERRY_CHECKSUM_RE.test(tokens[0]!)) {
+    return { ok: true };
+  }
+
+  for (const tok of tokens) {
+    if (!VALID_SHA512_SRI_RE.test(tok)) {
+      return {
+        ok: false,
+        level: 'error',
+        message: `Package '${id}' has malformed integrity digest ('${tok.slice(0, 24)}'). Expected valid sha512- SRI.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 export async function defaultRegistryPublishTime(name: string, version: string): Promise<string | null> {
   const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) return null;
-  const data = (await res.json()) as { time?: Record<string, string> };
-  return data.time?.[version] ?? null;
+  const data = (await res.json()) as { time?: Record<string, unknown> };
+  if (!data || typeof data.time !== 'object' || data.time === null) return null;
+  if (!Object.hasOwn(data.time, version)) return null;
+  const val = data.time[version];
+  return typeof val === 'string' ? val : null;
 }
 
 export async function auditLockfile(options: AuditLockfileOptions): Promise<{
@@ -121,6 +262,9 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
   checkedPackages: number;
   addedOrUpdatedPackages: number;
 }> {
+  if (options.allowlist !== undefined) {
+    validateLockguardAllowlist(options.allowlist);
+  }
   const headPkgs = parseLockfile(options.headPath, options.headContent);
   const basePkgs =
     options.baseContent !== undefined
@@ -149,7 +293,10 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
   const findings: LockguardFinding[] = [];
   const findingKeys = new Set<string>();
   const pushFinding = (f: LockguardFinding): void => {
-    const fk = `${f.ruleId}|${f.packageId}|${f.line}`;
+    const fk =
+      f.ruleId === 'LG001' || f.ruleId === 'LG002' || f.ruleId === 'LG005'
+        ? `${f.ruleId}|${f.packageId}`
+        : `${f.ruleId}|${f.packageId}|${f.line}|${f.message}`;
     if (!findingKeys.has(fk)) {
       findingKeys.add(fk);
       findings.push(f);
@@ -180,53 +327,43 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
       }
     }
 
-    // LG003: Tarball origin & unencrypted transport gate
-    if (pkg.resolved) {
-      if (/^(http:\/\/|git\+http:\/\/|git\+https:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
-        pushFinding({
-          ruleId: 'LG003',
-          level: 'error',
-          packageId: id,
-          line: pkg.line,
-          message: `Package '${id}' uses insecure or mutable git/HTTP tarball source '${pkg.resolved}'.`,
-        });
-      } else if (
-        pkg.resolved.startsWith('https://') &&
-        !isAllowedRegistryUrl(pkg.resolved, allowedRegistries)
-      ) {
-        pushFinding({
-          ruleId: 'LG003',
-          level: 'error',
-          packageId: id,
-          line: pkg.line,
-          message: `Package '${id}' resolves from untrusted registry origin '${pkg.resolved}'.`,
-        });
-      }
-    }
-
-    // LG004: Missing or weak SHA-1 integrity hash
-    if (!pkg.integrity) {
+    // LG003: Complete tarball origin, userinfo, and protocol/scheme gate
+    const originCheck = classifyResolvedOrigin(pkg, allowedRegistries);
+    if (!originCheck.ok) {
       pushFinding({
-        ruleId: 'LG004',
-        level: 'warning',
-        packageId: id,
-        line: pkg.line,
-        message: `Package '${id}' is missing a cryptographic subresource integrity hash.`,
-      });
-    } else if (pkg.integrity.startsWith('sha1-')) {
-      pushFinding({
-        ruleId: 'LG004',
+        ruleId: 'LG003',
         level: 'error',
         packageId: id,
         line: pkg.line,
-        message: `Package '${id}' uses deprecated weak SHA-1 integrity digest ('${pkg.integrity.slice(0, 16)}...'). Require sha512-.`,
+        message:
+          originCheck.reason === 'protocol'
+            ? `Package '${id}' uses insecure or mutable non-HTTPS source '${originCheck.display}'.`
+            : `Package '${id}' resolves from untrusted or credential-bearing registry origin '${originCheck.display}'.`,
       });
     }
 
-    // LG005: Typosquat check on newly added unscoped package names
-    if (isBrandNewName && !pkg.name.startsWith('@') && !HIGH_VALUE_TARGETS.includes(pkg.name)) {
+    // LG004: Missing, weak (SHA-1/MD5/SHA-256), or malformed integrity hash
+    const intCheck = classifyIntegrity(pkg);
+    if (!intCheck.ok) {
+      pushFinding({
+        ruleId: 'LG004',
+        level: intCheck.level,
+        packageId: id,
+        line: pkg.line,
+        message: intCheck.message,
+      });
+    }
+
+    // LG005: Typosquat check on newly added unscoped package names (length >= 4 protects next, rxjs, vite, zod)
+    if (
+      isBrandNewName &&
+      !pkg.name.startsWith('@') &&
+      pkg.name.length >= 3 &&
+      !HIGH_VALUE_TARGETS.includes(pkg.name)
+    ) {
       for (const target of HIGH_VALUE_TARGETS) {
-        if (target.length >= 5 && damerauLevenshtein(pkg.name, target) === 1) {
+        const minLen = target.length >= 4 ? 3 : 4;
+        if (pkg.name.length >= minLen && damerauLevenshtein(pkg.name, target) === 1) {
           pushFinding({
             ruleId: 'LG005',
             level: 'warning',
@@ -267,7 +404,7 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
 
   const builder = new SarifBuilder({
     toolName: 'lockguard-ci',
-    toolVersion: '0.1.1',
+    toolVersion: LOCKGUARD_VERSION,
     informationUri: 'https://github.com/vovanmix-oss/lockguard-ci',
   });
   builder.addRule({
@@ -287,7 +424,9 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
   });
   builder.addRule({
     id: 'LG004',
-    shortDescription: { text: 'Missing or weak (SHA-1) lockfile integrity hash' },
+    shortDescription: {
+      text: 'Missing lockfile integrity hash (warning) or weak/malformed non-SHA-512 integrity digest (error)',
+    },
     defaultConfiguration: { level: 'warning' },
   });
   builder.addRule({
@@ -302,8 +441,8 @@ export async function auditLockfile(options: AuditLockfileOptions): Promise<{
       level: f.level,
       message: f.message,
       file: options.headPath,
-      startLine: f.line,
-      lineContentForFingerprint: `${f.ruleId}:${f.packageId}`,
+      startLine: Math.max(1, f.line),
+      lineContentForFingerprint: `${f.ruleId}:${f.packageId}:${f.line}`,
     });
   }
 

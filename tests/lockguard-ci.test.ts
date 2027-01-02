@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import { validateSarifLog } from 'ci-report-kit';
 import { auditLockfile, parseBunLock, parsePnpmLock } from '../src/index.js';
 

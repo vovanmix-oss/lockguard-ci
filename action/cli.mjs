@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { readFile, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // node_modules/ci-report-kit/dist/fingerprint.js
 var FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
@@ -533,22 +536,14 @@ function sarifToJUnit(log, options) {
 }
 
 // src/parsers.ts
-function findLineNumber(raw, searchNeedle) {
-  const idx = raw.indexOf(searchNeedle);
-  if (idx < 0) return 1;
-  let line = 1;
-  for (let i = 0; i < idx; i++) {
-    if (raw.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
 function stripJsonc(raw) {
+  const cleanedRaw = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   let out = "";
   let inStr = false;
   let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    const next = raw[i + 1];
+  for (let i = 0; i < cleanedRaw.length; i++) {
+    const ch = cleanedRaw[i];
+    const next = cleanedRaw[i + 1];
     if (inStr) {
       out += ch;
       if (escaped) {
@@ -564,18 +559,29 @@ function stripJsonc(raw) {
       inStr = true;
       out += ch;
     } else if (ch === "/" && next === "/") {
-      while (i < raw.length && raw[i] !== "\n") i++;
-      out += "\n";
+      while (i < cleanedRaw.length && cleanedRaw[i] !== "\n") i++;
+      if (i < cleanedRaw.length) out += "\n";
     } else if (ch === "/" && next === "*") {
       i += 2;
-      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
-        if (raw[i] === "\n") out += "\n";
+      let closed = false;
+      while (i < cleanedRaw.length) {
+        if (cleanedRaw[i] === "*" && cleanedRaw[i + 1] === "/") {
+          i++;
+          closed = true;
+          break;
+        }
+        if (cleanedRaw[i] === "\n") out += "\n";
         i++;
       }
-      i++;
+      if (!closed) {
+        throw new SyntaxError("Unterminated block comment in JSONC lockfile");
+      }
     } else {
       out += ch;
     }
+  }
+  if (inStr) {
+    throw new SyntaxError("Unterminated string literal in JSONC lockfile");
   }
   let cleaned = "";
   inStr = false;
@@ -611,72 +617,325 @@ function stripJsonc(raw) {
   }
   return cleaned;
 }
+function parseJsonAstPreservingDuplicates(rawInput) {
+  const raw = rawInput.startsWith("\uFEFF") ? rawInput.slice(1) : rawInput;
+  JSON.parse(raw);
+  let pos = 0;
+  let line = 1;
+  const skipWs = () => {
+    while (pos < raw.length) {
+      const c = raw.charCodeAt(pos);
+      if (c === 10) {
+        line++;
+        pos++;
+      } else if (c === 32 || c === 9 || c === 13) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+  };
+  const readString = () => {
+    const startLine = line;
+    const start = pos;
+    pos++;
+    while (pos < raw.length) {
+      const ch = raw[pos];
+      if (ch === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (ch === '"') {
+        pos++;
+        return { value: JSON.parse(raw.slice(start, pos)), line: startLine };
+      }
+      pos++;
+    }
+    throw new SyntaxError("Unexpected end of JSON string");
+  };
+  const readValue = (depth) => {
+    if (depth > 128) {
+      throw new RangeError("Lockfile JSON exceeds maximum nesting depth (128)");
+    }
+    skipWs();
+    const startLine = line;
+    const ch = raw[pos];
+    if (ch === "{") {
+      pos++;
+      skipWs();
+      const properties = [];
+      if (raw[pos] === "}") {
+        pos++;
+        return { kind: "object", line: startLine, properties };
+      }
+      while (pos < raw.length) {
+        skipWs();
+        const k = readString();
+        skipWs();
+        pos++;
+        const val = readValue(depth + 1);
+        properties.push({ key: k.value, keyLine: k.line, value: val });
+        skipWs();
+        if (raw[pos] === ",") {
+          pos++;
+          continue;
+        }
+        if (raw[pos] === "}") {
+          pos++;
+          break;
+        }
+      }
+      return { kind: "object", line: startLine, properties };
+    }
+    if (ch === "[") {
+      pos++;
+      skipWs();
+      const items = [];
+      if (raw[pos] === "]") {
+        pos++;
+        return { kind: "array", line: startLine, items };
+      }
+      while (pos < raw.length) {
+        items.push(readValue(depth + 1));
+        skipWs();
+        if (raw[pos] === ",") {
+          pos++;
+          continue;
+        }
+        if (raw[pos] === "]") {
+          pos++;
+          break;
+        }
+      }
+      return { kind: "array", line: startLine, items };
+    }
+    if (ch === '"') {
+      const s = readString();
+      return { kind: "string", line: s.line, value: s.value };
+    }
+    if (raw.startsWith("true", pos)) {
+      pos += 4;
+      return { kind: "boolean", line: startLine, value: true };
+    }
+    if (raw.startsWith("false", pos)) {
+      pos += 5;
+      return { kind: "boolean", line: startLine, value: false };
+    }
+    if (raw.startsWith("null", pos)) {
+      pos += 4;
+      return { kind: "null", line: startLine, value: null };
+    }
+    const numStart = pos;
+    while (pos < raw.length && !/[\s,\}\]]/.test(raw[pos])) pos++;
+    return { kind: "number", line: startLine, value: Number(raw.slice(numStart, pos)) };
+  };
+  return readValue(1);
+}
+function getAllObjectProps(obj, propName) {
+  return obj.properties.filter((p) => p.key === propName);
+}
+function getLastStringProp(obj, propName) {
+  const matches = getAllObjectProps(obj, propName);
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const v = matches[i].value;
+    if (v.kind === "string") return v.value;
+  }
+  return void 0;
+}
+function anyBooleanTrueProp(obj, propName) {
+  return getAllObjectProps(obj, propName).some((p) => p.value.kind === "boolean" && p.value.value === true);
+}
 function extractPkgNameFromNodeModulesKey(pathKey) {
-  const idx = pathKey.lastIndexOf("node_modules/");
+  const norm = pathKey.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("node_modules/");
   if (idx === -1) return null;
-  const tail = pathKey.slice(idx + "node_modules/".length).trim();
+  const tail = norm.slice(idx + "node_modules/".length).trim();
   return tail || null;
 }
-function parseNpmPackageLock(raw) {
-  const data = JSON.parse(raw);
-  const out = [];
-  for (const [key, entry] of Object.entries(data.packages ?? {})) {
-    if (key === "" || entry.link) continue;
-    const name = entry.name ?? extractPkgNameFromNodeModulesKey(key);
-    if (!name || !entry.version) continue;
+function emitPackagesFromEntryObject(name, version, entryLine, entryObj, out) {
+  const hasInstallScript = anyBooleanTrueProp(entryObj, "hasInstallScript");
+  const inBundle = anyBooleanTrueProp(entryObj, "inBundle") || anyBooleanTrueProp(entryObj, "bundled");
+  const resolvedProps = getAllObjectProps(entryObj, "resolved").filter((p) => p.value.kind === "string");
+  const integrityProps = getAllObjectProps(entryObj, "integrity").filter((p) => p.value.kind === "string");
+  const count = Math.max(1, resolvedProps.length, integrityProps.length);
+  for (let idx = 0; idx < count; idx++) {
+    const resItem = resolvedProps[idx] ?? resolvedProps[resolvedProps.length - 1];
+    const intItem = integrityProps[idx] ?? integrityProps[integrityProps.length - 1];
+    const resolvedVal = resItem && resItem.value.kind === "string" && resItem.value.value ? resItem.value.value : void 0;
+    const integrityVal = intItem && intItem.value.kind === "string" && intItem.value.value ? intItem.value.value : void 0;
+    const line = resItem?.keyLine ?? intItem?.keyLine ?? entryLine;
     out.push({
       name,
-      version: entry.version,
-      ...entry.resolved ? { resolved: entry.resolved } : {},
-      ...entry.integrity ? { integrity: entry.integrity } : {},
-      hasInstallScript: Boolean(entry.hasInstallScript),
-      line: findLineNumber(raw, `"${key}"`)
+      version,
+      ...resolvedVal !== void 0 ? { resolved: resolvedVal } : {},
+      ...integrityVal !== void 0 ? { integrity: integrityVal } : {},
+      hasInstallScript,
+      ...inBundle ? { inBundle: true } : {},
+      line
     });
+  }
+}
+function parseNpmPackageLock(raw) {
+  const root = parseJsonAstPreservingDuplicates(raw);
+  if (root.kind !== "object") return [];
+  const out = [];
+  const packagesBlocks = getAllObjectProps(root, "packages");
+  for (const pkgBlock of packagesBlocks) {
+    if (pkgBlock.value.kind !== "object") continue;
+    for (const prop of pkgBlock.value.properties) {
+      if (prop.key === "" || prop.value.kind !== "object") continue;
+      const entryObj = prop.value;
+      const isLink = anyBooleanTrueProp(entryObj, "link");
+      const hasResolved = getAllObjectProps(entryObj, "resolved").some(
+        (p) => p.value.kind === "string" && p.value.value.length > 0
+      );
+      if (isLink && !hasResolved && !anyBooleanTrueProp(entryObj, "hasInstallScript")) {
+        continue;
+      }
+      const explicitName = getLastStringProp(entryObj, "name");
+      const name = explicitName ?? extractPkgNameFromNodeModulesKey(prop.key);
+      const version = getLastStringProp(entryObj, "version");
+      if (!name || !version) continue;
+      emitPackagesFromEntryObject(name, version, prop.keyLine, entryObj, out);
+    }
+  }
+  if (out.length === 0) {
+    const walkV1Deps = (depsObj, depth) => {
+      if (depth > 64) return;
+      for (const prop of depsObj.properties) {
+        if (prop.value.kind !== "object") continue;
+        const depNode = prop.value;
+        const rawVer = getLastStringProp(depNode, "version");
+        if (rawVer) {
+          let name = prop.key;
+          let version = rawVer;
+          if (rawVer.startsWith("npm:")) {
+            const sub = rawVer.slice(4);
+            const atIdx = sub.startsWith("@") ? sub.indexOf("@", 1) : sub.indexOf("@");
+            if (atIdx > 0) {
+              name = sub.slice(0, atIdx);
+              version = sub.slice(atIdx + 1);
+            }
+          } else if (/^(?:file|link|git|http|https|ssh|github|gitlab):/i.test(rawVer)) {
+            emitPackagesFromEntryObject(name, rawVer, prop.keyLine, depNode, out);
+            out[out.length - 1].resolved = out[out.length - 1].resolved ?? rawVer;
+            for (const nested of getAllObjectProps(depNode, "dependencies")) {
+              if (nested.value.kind === "object") walkV1Deps(nested.value, depth + 1);
+            }
+            continue;
+          }
+          emitPackagesFromEntryObject(name, version, prop.keyLine, depNode, out);
+        }
+        for (const nested of getAllObjectProps(depNode, "dependencies")) {
+          if (nested.value.kind === "object") walkV1Deps(nested.value, depth + 1);
+        }
+      }
+    };
+    for (const depBlock of getAllObjectProps(root, "dependencies")) {
+      if (depBlock.value.kind === "object") {
+        walkV1Deps(depBlock.value, 1);
+      }
+    }
   }
   return out;
 }
 function parseBunLock(raw) {
   const cleaned = stripJsonc(raw);
-  const data = JSON.parse(cleaned);
-  const trusted = new Set(data.trustedDependencies ?? []);
+  const root = parseJsonAstPreservingDuplicates(cleaned);
+  if (root.kind !== "object") return [];
+  const trusted = /* @__PURE__ */ new Set();
+  for (const tdProp of getAllObjectProps(root, "trustedDependencies")) {
+    if (tdProp.value.kind === "array") {
+      for (const item of tdProp.value.items) {
+        if (item.kind === "string") trusted.add(item.value);
+      }
+    }
+  }
   const out = [];
-  for (const [alias, tuple] of Object.entries(data.packages ?? {})) {
-    if (!Array.isArray(tuple) || typeof tuple[0] !== "string") continue;
-    const idStr = tuple[0];
-    const npmAliasIdx = idStr.indexOf("@npm:");
-    const normalizedId = npmAliasIdx > 0 ? idStr.slice(npmAliasIdx + 5) : idStr;
-    const atIdx = normalizedId.lastIndexOf("@");
-    if (atIdx <= 0) continue;
-    const name = normalizedId.slice(0, atIdx);
-    const version = normalizedId.slice(atIdx + 1);
-    const resolved = typeof tuple[1] === "string" && tuple[1] ? tuple[1] : void 0;
-    const meta = typeof tuple[2] === "object" && tuple[2] !== null ? tuple[2] : {};
-    const integrity = typeof tuple[3] === "string" && tuple[3] ? tuple[3] : void 0;
-    const hasLifecycle = Boolean(meta.hasInstallScript) || Boolean(meta.scripts && typeof meta.scripts === "object") || trusted.has(name);
-    out.push({
-      name,
-      version,
-      ...resolved ? { resolved } : {},
-      ...integrity ? { integrity } : {},
-      hasInstallScript: hasLifecycle,
-      line: findLineNumber(raw, `"${alias}"`)
-    });
+  for (const pkgBlock of getAllObjectProps(root, "packages")) {
+    if (pkgBlock.value.kind !== "object") continue;
+    for (const prop of pkgBlock.value.properties) {
+      if (prop.key === "" || prop.value.kind !== "array") continue;
+      const tuple = prop.value.items;
+      const idNode = tuple[0];
+      if (!idNode || idNode.kind !== "string") continue;
+      const idStr = idNode.value;
+      const npmAliasIdx = idStr.indexOf("@npm:");
+      const normalizedId = npmAliasIdx > 0 ? idStr.slice(npmAliasIdx + 5) : idStr;
+      const atIdx = normalizedId.startsWith("@") ? normalizedId.indexOf("@", 1) : normalizedId.indexOf("@");
+      if (atIdx <= 0) continue;
+      const name = normalizedId.slice(0, atIdx);
+      const version = normalizedId.slice(atIdx + 1);
+      if (version.startsWith("workspace:") || version.startsWith("link:") || version.startsWith("portal:")) {
+        continue;
+      }
+      const resolvedNode = tuple[1];
+      const metaNode = tuple[2];
+      const integrityNode = tuple[3];
+      let resolved = resolvedNode && resolvedNode.kind === "string" && resolvedNode.value ? resolvedNode.value : void 0;
+      if (!resolved && /^(?:https?:|git\+|git:|ssh:|file:|github:|gitlab:|ftp:)/i.test(version)) {
+        resolved = version;
+      }
+      const integrity = integrityNode && integrityNode.kind === "string" && integrityNode.value ? integrityNode.value : void 0;
+      let hasMetaLifecycle = false;
+      if (metaNode && metaNode.kind === "object") {
+        hasMetaLifecycle = anyBooleanTrueProp(metaNode, "hasInstallScript") || getAllObjectProps(metaNode, "scripts").some((s) => s.value.kind === "object");
+      }
+      out.push({
+        name,
+        version,
+        ...resolved !== void 0 ? { resolved } : {},
+        ...integrity !== void 0 ? { integrity } : {},
+        hasInstallScript: hasMetaLifecycle || trusted.has(name),
+        line: prop.keyLine
+      });
+    }
   }
   return out;
 }
 function parsePnpmLock(raw) {
   const lines = raw.split(/\r?\n/);
   const pkgMap = /* @__PURE__ */ new Map();
+  const localWorkspaceKeys = /* @__PURE__ */ new Set();
   let section = "none";
   let currentKey = null;
   const parseKeySpec = (spec) => {
-    let s = spec.trim().replace(/^['"]|['"]$/g, "").replace(/:$/, "").trim();
+    let s = spec.trim();
+    if (s.startsWith("'") && s.endsWith("'") || s.startsWith('"') && s.endsWith('"')) {
+      s = s.slice(1, -1).trim();
+    }
     if (s.startsWith("/")) s = s.slice(1);
     const paren = s.indexOf("(");
     if (paren > 0) s = s.slice(0, paren);
-    const atIdx = s.lastIndexOf("@");
-    if (atIdx <= 0) return null;
-    return { name: s.slice(0, atIdx), version: s.slice(atIdx + 1) };
+    if (!s) return null;
+    const firstSlash = s.indexOf("/");
+    const nameEndSlash = s.startsWith("@") ? firstSlash > 0 ? s.indexOf("/", firstSlash + 1) : -1 : firstSlash;
+    const verAt = s.startsWith("@") ? s.indexOf("@", 1) : s.indexOf("@");
+    let name = "";
+    let rawVer = "";
+    if (verAt > 0 && (nameEndSlash === -1 || verAt < nameEndSlash)) {
+      name = s.slice(0, verAt);
+      rawVer = s.slice(verAt + 1);
+    } else if (nameEndSlash > 0) {
+      name = s.slice(0, nameEndSlash);
+      rawVer = s.slice(nameEndSlash + 1);
+    } else {
+      return null;
+    }
+    if (!name || !rawVer) return null;
+    if (rawVer.startsWith("workspace:") || rawVer.startsWith("link:")) {
+      const targetPath = rawVer.slice(rawVer.indexOf(":") + 1);
+      if (!targetPath.includes("..")) {
+        return null;
+      }
+      return { name, version: rawVer, nonRegistrySpec: rawVer };
+    }
+    if (/^(?:file:|https?:|git\+|git:|ssh:|github:|gitlab:)/i.test(rawVer)) {
+      return { name, version: rawVer, nonRegistrySpec: rawVer };
+    }
+    const under = rawVer.indexOf("_");
+    const version = under > 0 ? rawVer.slice(0, under) : rawVer;
+    return version ? { name, version } : null;
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -688,7 +947,7 @@ function parsePnpmLock(raw) {
       continue;
     }
     if (section === "none") continue;
-    const hdr = /^  ([^\s][^:]*|\'[^']+\'|\"[^"]+\"):\s*(\{\})?$/.exec(line);
+    const hdr = /^  ('[^']+'|"[^"]+"|[^\s][^:]*):\s*(\{\})?$/.exec(line);
     if (hdr) {
       const parsed = parseKeySpec(hdr[1]);
       if (parsed) {
@@ -698,6 +957,7 @@ function parsePnpmLock(raw) {
           pkgMap.set(id, {
             name: parsed.name,
             version: parsed.version,
+            ...parsed.nonRegistrySpec ? { resolved: parsed.nonRegistrySpec } : {},
             hasInstallScript: false,
             line: i + 1
           });
@@ -709,21 +969,62 @@ function parsePnpmLock(raw) {
     }
     if (!currentKey) continue;
     const entry = pkgMap.get(currentKey);
-    const intMatch = /integrity:\s*['"]?(sha\d+-[A-Za-z0-9+/=]+|[A-Za-z0-9+/=-]+)['"]?/.exec(line);
-    if (intMatch) {
-      entry.integrity = intMatch[1].replace(/^['"]|['"]$/g, "");
-    }
-    const tarMatch = /tarball:\s*([^,\s}]+)/.exec(line);
-    if (tarMatch) {
-      entry.resolved = tarMatch[1].replace(/^['"]|['"]$/g, "");
-    }
-    if (/hasBin:|requiresBuild:\s*true/.test(line)) {
-      if (/requiresBuild:\s*true/.test(line)) {
-        entry.hasInstallScript = true;
+    const dirMatch = /directory:\s*['"]?([^,'"\s}]+)['"]?/.exec(line);
+    if (dirMatch) {
+      const dirPath = dirMatch[1];
+      if (dirPath.includes("..") || dirPath.startsWith("/")) {
+        entry.resolved = `file:${dirPath}`;
+      } else {
+        localWorkspaceKeys.add(currentKey);
       }
+    }
+    const intMatch = /integrity:\s*('[^']+'|"[^"]+"|[^,}\s]+)/.exec(line);
+    if (intMatch) {
+      entry.integrity = intMatch[1].trim().replace(/^['"]|['"]$/g, "");
+    }
+    const tarMatch = /tarball:\s*('[^']+'|"[^"]+"|[^,\s}]+)/.exec(line);
+    if (tarMatch) {
+      entry.resolved = tarMatch[1].trim().replace(/^['"]|['"]$/g, "");
+    }
+    if (/requiresBuild:\s*true/.test(line)) {
+      entry.hasInstallScript = true;
+    }
+  }
+  for (const wsKey of localWorkspaceKeys) {
+    const e = pkgMap.get(wsKey);
+    if (e && !e.hasInstallScript) {
+      pkgMap.delete(wsKey);
     }
   }
   return Array.from(pkgMap.values());
+}
+function splitQuoteAwareCommas(rawHdr) {
+  const parts = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < rawHdr.length; i++) {
+    const ch = rawHdr[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < rawHdr.length) {
+        cur += ch + rawHdr[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === ",") {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts.map((s) => s.replace(/^['"]|['"]$/g, "").trim()).filter(Boolean);
 }
 function parseYarnLock(raw) {
   const lines = raw.split(/\r?\n/);
@@ -735,9 +1036,10 @@ function parseYarnLock(raw) {
   let resolved = "";
   let integrity = "";
   const extractNameFromDescriptor = (desc) => {
-    let s = desc.trim().replace(/^['"]|['"]$/g, "");
+    const s = desc.trim().replace(/^['"]|['"]$/g, "");
     if (!s || s === "__metadata") return null;
-    if (/@(?:workspace|link|portal):/.test(s)) return null;
+    if (/@(?:workspace|portal):/.test(s)) return null;
+    if (/@link:/.test(s) && !s.includes("..")) return null;
     const atIdx = s.startsWith("@") ? s.indexOf("@", 1) : s.indexOf("@");
     if (atIdx <= 0) return null;
     const rangePart = s.slice(atIdx + 1);
@@ -750,6 +1052,7 @@ function parseYarnLock(raw) {
   };
   const flushBlock = () => {
     if (currentHeaders.length === 0 || !version) return;
+    if (isBerry && resolved && /@(?:workspace|portal):/.test(resolved)) return;
     for (const h of currentHeaders) {
       const name = extractNameFromDescriptor(h);
       if (!name) continue;
@@ -761,6 +1064,7 @@ function parseYarnLock(raw) {
           ...resolved ? { resolved } : {},
           ...integrity ? { integrity } : {},
           hasInstallScript: false,
+          ...isBerry ? { isYarnBerry: true } : {},
           line: headerLine
         });
       }
@@ -773,7 +1077,7 @@ function parseYarnLock(raw) {
     if (!line.startsWith(" ") && !line.startsWith("	") && trimmed.endsWith(":")) {
       flushBlock();
       const rawHdr = trimmed.slice(0, -1);
-      currentHeaders = rawHdr.split(",").map((s) => s.trim().replace(/^['"]|['"]$/g, ""));
+      currentHeaders = splitQuoteAwareCommas(rawHdr);
       headerLine = i + 1;
       version = "";
       resolved = "";
@@ -793,7 +1097,7 @@ function parseYarnLock(raw) {
       if (vm) version = vm[1].trim();
       const rm = /^resolved\s+["']([^"']+)["']$/.exec(trimmed);
       if (rm) resolved = rm[1].trim();
-      const im = /^integrity\s+["']?([^\s"']+)["']?$/.exec(trimmed);
+      const im = /^integrity\s+["']?(.+?)["']?$/.exec(trimmed);
       if (im) integrity = im[1].trim();
     }
   }
@@ -801,19 +1105,21 @@ function parseYarnLock(raw) {
   return Array.from(pkgMap.values());
 }
 function parseLockfile(filePath, rawContent) {
-  if (filePath.endsWith("yarn.lock")) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith("yarn.lock")) {
     return parseYarnLock(rawContent);
   }
-  if (filePath.endsWith("pnpm-lock.yaml") || filePath.endsWith(".yaml") || filePath.endsWith(".yml")) {
+  if (lower.endsWith("pnpm-lock.yaml") || lower.endsWith(".yaml") || lower.endsWith(".yml")) {
     return parsePnpmLock(rawContent);
   }
-  if (filePath.endsWith("bun.lock")) {
+  if (lower.endsWith("bun.lock")) {
     return parseBunLock(rawContent);
   }
   return parseNpmPackageLock(rawContent);
 }
 
 // src/auditor.ts
+var LOCKGUARD_VERSION = "0.1.1";
 var HIGH_VALUE_TARGETS = [
   "axios",
   "chalk",
@@ -838,9 +1144,22 @@ var HIGH_VALUE_TARGETS = [
   "vite",
   "vitest",
   "webpack",
-  "ws",
   "zod"
 ];
+function validateLockguardAllowlist(raw) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Invalid LockGuard allowlist: expected a JSON object");
+  }
+  const rec = raw;
+  for (const field of ["allowInstallScripts", "allowFreshPackages", "allowedRegistries"]) {
+    if (rec[field] !== void 0) {
+      if (!Array.isArray(rec[field]) || !rec[field].every((x) => typeof x === "string")) {
+        throw new Error(`Invalid LockGuard allowlist field "${field}": expected an array of strings`);
+      }
+    }
+  }
+  return rec;
+}
 function damerauLevenshtein(a, b) {
   const al = a.length;
   const bl = b.length;
@@ -867,13 +1186,20 @@ function damerauLevenshtein(a, b) {
 function isAllowedRegistryUrl(resolvedUrl, allowedPrefixes) {
   let target;
   try {
-    target = new URL(resolvedUrl);
+    target = new URL(resolvedUrl.trim());
   } catch {
+    return false;
+  }
+  if (target.protocol !== "https:") {
+    return false;
+  }
+  if (target.username !== "" || target.password !== "") {
     return false;
   }
   for (const rawPrefix of allowedPrefixes) {
     try {
-      const allowed = new URL(rawPrefix);
+      const allowed = new URL(rawPrefix.trim());
+      if (allowed.protocol !== "https:") continue;
       if (target.protocol !== allowed.protocol || target.host !== allowed.host) {
         continue;
       }
@@ -887,15 +1213,118 @@ function isAllowedRegistryUrl(resolvedUrl, allowedPrefixes) {
   }
   return false;
 }
+function classifyResolvedOrigin(pkg, allowedRegistries) {
+  if (!pkg.resolved) return { ok: true };
+  let candidate = pkg.resolved.trim();
+  if (!candidate) return { ok: true };
+  if (pkg.isYarnBerry) {
+    const unwrapBerry = (spec) => {
+      const atIdx = spec.startsWith("@") ? spec.indexOf("@", 1) : spec.indexOf("@");
+      return atIdx > 0 ? spec.slice(atIdx + 1) : spec;
+    };
+    let locator = unwrapBerry(candidate);
+    if (locator.startsWith("patch:")) {
+      const hashIdx = locator.indexOf("#");
+      const inner = decodeURIComponent(hashIdx > 0 ? locator.slice(6, hashIdx) : locator.slice(6));
+      locator = unwrapBerry(inner);
+    }
+    if (locator.startsWith("workspace:") || locator.startsWith("portal:")) {
+      return { ok: true };
+    }
+    if (locator.startsWith("npm:")) {
+      const allowsPublicNpmOrYarn = allowedRegistries.some((r) => {
+        try {
+          const u = new URL(r.trim());
+          return u.protocol === "https:" && (u.host === "registry.npmjs.org" || u.host === "registry.yarnpkg.com");
+        } catch {
+          return false;
+        }
+      });
+      return allowsPublicNpmOrYarn ? { ok: true } : { ok: false, reason: "origin", display: candidate };
+    }
+    candidate = locator;
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, reason: "protocol", display: candidate };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: "protocol", display: candidate };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { ok: false, reason: "origin", display: candidate };
+  }
+  if (!isAllowedRegistryUrl(candidate, allowedRegistries)) {
+    return { ok: false, reason: "origin", display: candidate };
+  }
+  return { ok: true };
+}
+var VALID_SHA512_SRI_RE = /^sha512-[A-Za-z0-9+/]{2,}={0,2}(?:\?[^\s]+)?$/;
+var WEAK_DIGEST_RE = /^(?:sha1|md5)-/i;
+var SUB_SHA512_SRI_RE = /^sha(?:224|256|384)-/i;
+var VALID_YARN_BERRY_CHECKSUM_RE = /^(?:[0-9a-z]+\/)?[0-9a-f]{8,128}$/i;
+function classifyIntegrity(pkg) {
+  const id = `${pkg.name}@${pkg.version}`;
+  const raw = pkg.integrity?.trim() ?? "";
+  if (!raw) {
+    if (pkg.inBundle && !pkg.resolved) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      level: "warning",
+      message: `Package '${id}' is missing a cryptographic subresource integrity hash.`
+    };
+  }
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (WEAK_DIGEST_RE.test(tok)) {
+      return {
+        ok: false,
+        level: "error",
+        message: `Package '${id}' uses deprecated weak integrity digest ('${tok.slice(0, 16)}...'). Require sha512-.`
+      };
+    }
+    if (SUB_SHA512_SRI_RE.test(tok)) {
+      return {
+        ok: false,
+        level: "error",
+        message: `Package '${id}' uses non-SHA-512 integrity digest ('${tok.slice(0, 16)}...'). Require sha512-.`
+      };
+    }
+  }
+  if (pkg.isYarnBerry && tokens.length === 1 && VALID_YARN_BERRY_CHECKSUM_RE.test(tokens[0])) {
+    return { ok: true };
+  }
+  for (const tok of tokens) {
+    if (!VALID_SHA512_SRI_RE.test(tok)) {
+      return {
+        ok: false,
+        level: "error",
+        message: `Package '${id}' has malformed integrity digest ('${tok.slice(0, 24)}'). Expected valid sha512- SRI.`
+      };
+    }
+  }
+  return { ok: true };
+}
 async function defaultRegistryPublishTime(name, version) {
   const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
-    headers: { Accept: "application/json" }
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(1e4)
   });
   if (!res.ok) return null;
   const data = await res.json();
-  return data.time?.[version] ?? null;
+  if (!data || typeof data.time !== "object" || data.time === null) return null;
+  if (!Object.hasOwn(data.time, version)) return null;
+  const val = data.time[version];
+  return typeof val === "string" ? val : null;
 }
 async function auditLockfile(options) {
+  if (options.allowlist !== void 0) {
+    validateLockguardAllowlist(options.allowlist);
+  }
   const headPkgs = parseLockfile(options.headPath, options.headContent);
   const basePkgs = options.baseContent !== void 0 ? parseLockfile(options.basePath ?? options.headPath, options.baseContent) : null;
   const baseIds = /* @__PURE__ */ new Set();
@@ -918,7 +1347,7 @@ async function auditLockfile(options) {
   const findings = [];
   const findingKeys = /* @__PURE__ */ new Set();
   const pushFinding = (f) => {
-    const fk = `${f.ruleId}|${f.packageId}|${f.line}`;
+    const fk = f.ruleId === "LG001" || f.ruleId === "LG002" || f.ruleId === "LG005" ? `${f.ruleId}|${f.packageId}` : `${f.ruleId}|${f.packageId}|${f.line}|${f.message}`;
     if (!findingKeys.has(fk)) {
       findingKeys.add(fk);
       findings.push(f);
@@ -944,45 +1373,30 @@ async function auditLockfile(options) {
         });
       }
     }
-    if (pkg.resolved) {
-      if (/^(http:\/\/|git\+http:\/\/|git\+https:\/\/|git:\/\/|git\+ssh:\/\/)/i.test(pkg.resolved)) {
-        pushFinding({
-          ruleId: "LG003",
-          level: "error",
-          packageId: id,
-          line: pkg.line,
-          message: `Package '${id}' uses insecure or mutable git/HTTP tarball source '${pkg.resolved}'.`
-        });
-      } else if (pkg.resolved.startsWith("https://") && !isAllowedRegistryUrl(pkg.resolved, allowedRegistries)) {
-        pushFinding({
-          ruleId: "LG003",
-          level: "error",
-          packageId: id,
-          line: pkg.line,
-          message: `Package '${id}' resolves from untrusted registry origin '${pkg.resolved}'.`
-        });
-      }
-    }
-    if (!pkg.integrity) {
+    const originCheck = classifyResolvedOrigin(pkg, allowedRegistries);
+    if (!originCheck.ok) {
       pushFinding({
-        ruleId: "LG004",
-        level: "warning",
-        packageId: id,
-        line: pkg.line,
-        message: `Package '${id}' is missing a cryptographic subresource integrity hash.`
-      });
-    } else if (pkg.integrity.startsWith("sha1-")) {
-      pushFinding({
-        ruleId: "LG004",
+        ruleId: "LG003",
         level: "error",
         packageId: id,
         line: pkg.line,
-        message: `Package '${id}' uses deprecated weak SHA-1 integrity digest ('${pkg.integrity.slice(0, 16)}...'). Require sha512-.`
+        message: originCheck.reason === "protocol" ? `Package '${id}' uses insecure or mutable non-HTTPS source '${originCheck.display}'.` : `Package '${id}' resolves from untrusted or credential-bearing registry origin '${originCheck.display}'.`
       });
     }
-    if (isBrandNewName && !pkg.name.startsWith("@") && !HIGH_VALUE_TARGETS.includes(pkg.name)) {
+    const intCheck = classifyIntegrity(pkg);
+    if (!intCheck.ok) {
+      pushFinding({
+        ruleId: "LG004",
+        level: intCheck.level,
+        packageId: id,
+        line: pkg.line,
+        message: intCheck.message
+      });
+    }
+    if (isBrandNewName && !pkg.name.startsWith("@") && pkg.name.length >= 3 && !HIGH_VALUE_TARGETS.includes(pkg.name)) {
       for (const target of HIGH_VALUE_TARGETS) {
-        if (target.length >= 5 && damerauLevenshtein(pkg.name, target) === 1) {
+        const minLen = target.length >= 4 ? 3 : 4;
+        if (pkg.name.length >= minLen && damerauLevenshtein(pkg.name, target) === 1) {
           pushFinding({
             ruleId: "LG005",
             level: "warning",
@@ -1020,7 +1434,7 @@ async function auditLockfile(options) {
   }
   const builder = new SarifBuilder({
     toolName: "lockguard-ci",
-    toolVersion: "0.1.1",
+    toolVersion: LOCKGUARD_VERSION,
     informationUri: "https://github.com/vovanmix-oss/lockguard-ci"
   });
   builder.addRule({
@@ -1040,7 +1454,9 @@ async function auditLockfile(options) {
   });
   builder.addRule({
     id: "LG004",
-    shortDescription: { text: "Missing or weak (SHA-1) lockfile integrity hash" },
+    shortDescription: {
+      text: "Missing lockfile integrity hash (warning) or weak/malformed non-SHA-512 integrity digest (error)"
+    },
     defaultConfiguration: { level: "warning" }
   });
   builder.addRule({
@@ -1054,8 +1470,8 @@ async function auditLockfile(options) {
       level: f.level,
       message: f.message,
       file: options.headPath,
-      startLine: f.line,
-      lineContentForFingerprint: `${f.ruleId}:${f.packageId}`
+      startLine: Math.max(1, f.line),
+      lineContentForFingerprint: `${f.ruleId}:${f.packageId}:${f.line}`
     });
   }
   return {
@@ -1068,127 +1484,183 @@ async function auditLockfile(options) {
 
 // src/cli.ts
 var USAGE = "Usage: lockguard-ci <lockfile> [--base <base-lockfile>] [--min-age-hours <N>] [--allowlist <.lockguard-allow.json>] [--format markdown|json|sarif|junit] [--json] [-o <out>]\n";
-async function runCli(argv) {
+function normalizeArgv(rawArgs) {
+  const out = [];
+  for (const arg of rawArgs) {
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eq = arg.indexOf("=");
+      out.push(arg.slice(0, eq), arg.slice(eq + 1));
+    } else if (arg.startsWith("-o=")) {
+      out.push("-o", arg.slice(3));
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+function wantsJsonOutput(argv) {
+  const norm = normalizeArgv(argv);
+  for (let i = 0; i < norm.length; i++) {
+    if (norm[i] === "--json") return true;
+    if (norm[i] === "--format" && norm[i + 1] === "json") return true;
+  }
+  return false;
+}
+function reportCliError(msg, asJson) {
+  if (asJson) {
+    process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\n");
+  } else {
+    process.stderr.write(`Error: ${msg}
+`);
+  }
+  return 2;
+}
+async function runCli(rawArgv) {
+  const argv = normalizeArgv(rawArgv);
+  if (argv.includes("--version") || argv.includes("-v")) {
+    process.stdout.write(`${LOCKGUARD_VERSION}
+`);
+    return 0;
+  }
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const jsonErr = wantsJsonOutput(argv);
   let headPath = "";
   let basePath = "";
   let allowPath = "";
   let minAgeHours = 0;
   let format = "markdown";
+  let jsonFlag = false;
   let outputPath = "";
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "-h" || a === "--help") {
-      process.stdout.write(USAGE);
-      return 0;
-    } else if (a === "--base") {
+    if (a === "--base") {
       basePath = argv[++i] ?? "";
       if (!basePath) {
-        process.stderr.write("Error: --base requires a file path.\n");
-        return 2;
+        return reportCliError("--base requires a file path.", jsonErr);
       }
     } else if (a === "--allowlist") {
       allowPath = argv[++i] ?? "";
       if (!allowPath) {
-        process.stderr.write("Error: --allowlist requires a file path.\n");
-        return 2;
+        return reportCliError("--allowlist requires a file path.", jsonErr);
       }
     } else if (a === "--min-age-hours") {
       const rawAge = argv[++i];
-      const parsedAge = Number(rawAge);
-      if (rawAge === void 0 || !Number.isFinite(parsedAge) || parsedAge < 0) {
-        process.stderr.write(`Error: --min-age-hours must be a non-negative number, got '${rawAge ?? ""}'.
-`);
-        return 2;
+      const parsedAge = rawAge !== void 0 && rawAge.trim() !== "" ? Number(rawAge) : Number.NaN;
+      if (!Number.isFinite(parsedAge) || parsedAge < 0) {
+        return reportCliError(`--min-age-hours must be a non-negative number, got '${rawAge ?? ""}'.`, jsonErr);
       }
       minAgeHours = parsedAge;
     } else if (a === "--json") {
-      format = "json";
+      jsonFlag = true;
+      if (!argv.includes("--format")) {
+        format = "json";
+      }
     } else if (a === "--format") {
       const f = argv[++i];
       if (f === "markdown" || f === "json" || f === "sarif" || f === "junit") {
         format = f;
       } else {
-        process.stderr.write(`Error: unsupported --format '${f ?? ""}'. Expected markdown, json, sarif, or junit.
-`);
-        return 2;
+        return reportCliError(
+          `unsupported --format '${f ?? ""}'. Expected markdown, json, sarif, or junit.`,
+          jsonErr
+        );
       }
     } else if (a === "-o" || a === "--output") {
       outputPath = argv[++i] ?? "";
       if (!outputPath) {
-        process.stderr.write("Error: --output requires a file path.\n");
-        return 2;
+        return reportCliError("--output requires a file path.", jsonErr);
       }
     } else if (a.startsWith("-")) {
-      process.stderr.write(`Error: unknown option '${a}'.
-${USAGE}`);
-      return 2;
+      return reportCliError(`unknown option '${a}'.
+${USAGE.trim()}`, jsonErr);
     } else if (!headPath) {
       headPath = a;
     } else {
-      process.stderr.write(`Error: unexpected positional argument '${a}'.
-${USAGE}`);
-      return 2;
+      return reportCliError(`unexpected positional argument '${a}'.
+${USAGE.trim()}`, jsonErr);
     }
   }
   if (!headPath) {
-    process.stderr.write("Error: lockfile path required.\n");
-    return 2;
+    return reportCliError("lockfile path required.", jsonErr);
   }
-  let headContent;
-  let baseContent;
-  let allowlist;
   try {
-    headContent = await readFile(headPath, "utf8");
-    baseContent = basePath ? await readFile(basePath, "utf8") : void 0;
-    allowlist = allowPath ? JSON.parse(await readFile(allowPath, "utf8")) : void 0;
-  } catch (err) {
-    process.stderr.write(`Error: ${err.message}
-`);
-    return 2;
-  }
-  const res = await auditLockfile({
-    headPath,
-    headContent,
-    ...baseContent !== void 0 ? { baseContent, basePath } : {},
-    minAgeHours,
-    ...allowlist ? { allowlist } : {}
-  });
-  const hasError = res.findings.some((f) => f.level === "error");
-  let rendered = "";
-  if (format === "sarif") {
-    rendered = JSON.stringify(res.sarif, null, 2) + "\n";
-  } else if (format === "junit") {
-    rendered = serializeJUnit(sarifToJUnit(res.sarif)) + "\n";
-  } else if (format === "json") {
-    rendered = JSON.stringify(
-      {
-        ok: !hasError,
-        checkedPackages: res.checkedPackages,
-        addedOrUpdatedPackages: res.addedOrUpdatedPackages,
-        findings: res.findings
-      },
-      null,
-      2
-    ) + "\n";
-  } else {
-    const lines = [
-      `### LockGuard Supply-Chain Audit (\`${headPath}\`)`,
-      `- **Packages audited**: ${res.checkedPackages} (${res.addedOrUpdatedPackages} new/updated)`,
-      `- **Findings**: ${res.findings.length}`
-    ];
-    for (const f of res.findings) {
-      lines.push(`- **[${f.level.toUpperCase()}] ${f.ruleId}** (\`${f.packageId}\`, line ${f.line}): ${f.message}`);
+    const headContent = await readFile(headPath, "utf8");
+    const baseContent = basePath ? await readFile(basePath, "utf8") : void 0;
+    const allowlist = allowPath ? validateLockguardAllowlist(JSON.parse(await readFile(allowPath, "utf8"))) : void 0;
+    const res = await auditLockfile({
+      headPath,
+      headContent,
+      ...baseContent !== void 0 ? { baseContent, basePath } : {},
+      minAgeHours,
+      ...allowlist ? { allowlist } : {}
+    });
+    const hasError = res.findings.some((f) => f.level === "error");
+    let rendered = "";
+    if (format === "sarif") {
+      rendered = JSON.stringify(res.sarif, null, 2) + "\n";
+    } else if (format === "junit") {
+      rendered = serializeJUnit(sarifToJUnit(res.sarif)) + "\n";
+    } else if (format === "json") {
+      rendered = JSON.stringify(
+        {
+          ok: !hasError,
+          checkedPackages: res.checkedPackages,
+          addedOrUpdatedPackages: res.addedOrUpdatedPackages,
+          findings: res.findings
+        },
+        null,
+        2
+      ) + "\n";
+    } else {
+      const lines = [
+        `### LockGuard Supply-Chain Audit (\`${headPath}\`)`,
+        `- **Packages audited**: ${res.checkedPackages} (${res.addedOrUpdatedPackages} new/updated)`,
+        `- **Findings**: ${res.findings.length}`
+      ];
+      for (const f of res.findings) {
+        lines.push(`- **[${f.level.toUpperCase()}] ${f.ruleId}** (\`${f.packageId}\`, line ${f.line}): ${f.message}`);
+      }
+      rendered = lines.join("\n") + "\n";
     }
-    rendered = lines.join("\n") + "\n";
+    if (outputPath) {
+      await mkdir(dirname(resolve(outputPath)), { recursive: true });
+      await writeFile(outputPath, rendered, "utf8");
+      if (jsonFlag && format !== "json") {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              ok: !hasError,
+              output: resolve(outputPath),
+              format,
+              checkedPackages: res.checkedPackages,
+              addedOrUpdatedPackages: res.addedOrUpdatedPackages,
+              findings: res.findings
+            },
+            null,
+            2
+          ) + "\n"
+        );
+      }
+    } else {
+      process.stdout.write(rendered);
+    }
+    return hasError ? 1 : 0;
+  } catch (err) {
+    return reportCliError(err instanceof Error ? err.message : String(err), jsonErr);
   }
-  if (outputPath) {
-    await writeFile(outputPath, rendered, "utf8");
-  } else {
-    process.stdout.write(rendered);
-  }
-  return hasError ? 1 : 0;
 }
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli(process.argv.slice(2)).then((c) => {
     process.exitCode = c;
   });

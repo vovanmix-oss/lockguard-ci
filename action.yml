@@ -6,10 +6,14 @@ branding:
   color: 'red'
 inputs:
   head-lockfile:
-    description: 'Path to head package-lock.json, pnpm-lock.yaml, or bun.lock'
+    description: 'Path to head package-lock.json, pnpm-lock.yaml, yarn.lock, or bun.lock'
     required: true
   base-lockfile:
     description: 'Optional path to base lockfile for diffing newly added lifecycle scripts and upgrades'
+    required: false
+    default: ''
+  allowlist:
+    description: 'Optional path to .lockguard-allow.json allowlist file'
     required: false
     default: ''
   min-age-hours:
@@ -32,6 +36,7 @@ runs:
       env:
         LG_HEAD: ${{ inputs.head-lockfile }}
         LG_BASE: ${{ inputs.base-lockfile }}
+        LG_ALLOW: ${{ inputs.allowlist }}
         LG_AGE: ${{ inputs.min-age-hours }}
         LG_FMT: ${{ inputs.format }}
         LG_OUT: ${{ inputs.output }}
@@ -39,5 +44,6 @@ runs:
         set -euo pipefail
         ARGS=("$LG_HEAD" "--min-age-hours" "$LG_AGE" "--format" "$LG_FMT")
         [ -n "$LG_BASE" ] && ARGS+=("--base" "$LG_BASE")
+        [ -n "$LG_ALLOW" ] && ARGS+=("--allowlist" "$LG_ALLOW")
         [ -n "$LG_OUT" ] && ARGS+=("-o" "$LG_OUT")
         node "${{ github.action_path }}/action/cli.mjs" "${ARGS[@]}"

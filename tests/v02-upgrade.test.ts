@@ -1,5 +1,6 @@
 
-import test from 'node:test';
+import { test } from 'vitest';
+import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { parseLockfile, parseYarnLock } from '../src/index.js';
@@ -28,5 +29,5 @@ test('parseYarnLock parses both Yarn Classic v1 and Yarn Berry v4 lockfiles', ()
   assert.equal(parsedV4.length, 1);
   assert.equal(parsedV4[0]?.name, 'fetch-sse-kit');
   assert.equal(parsedV4[0]?.version, '0.1.0');
-  assert.equal(existsSync(new URL('../../action/cli.mjs', import.meta.url)), true);
+  assert.equal(existsSync(resolve('action/cli.mjs')), true);
 });

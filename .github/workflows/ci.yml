@@ -20,6 +20,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - run: npm install --no-save
+      - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run build
+      - name: Verify action/cli.mjs bundle has zero drift
+        run: git diff --exit-code action/cli.mjs
+      - run: npm run test:coverage
+      - run: npm run verify:wild
+      - run: npm pack --dry-run
